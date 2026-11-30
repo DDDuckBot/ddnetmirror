@@ -210,11 +210,20 @@ def find_tagged_device(host, port, token, ca_file, text, device_id):
     return find_device(host, port, token, ca_file, device_filter, described)
 
 
+class ServerError(FetchError):
+    """get_config returned errors. The message joins CloudVision's error text,
+    which may quote config text; count is the number of errors."""
+
+    def __init__(self, errors):
+        super().__init__(f"get_config failed: {'; '.join(errors)}")
+        self.count = len(errors)
+
+
 def fetch_running_config(server, token, ca_bytes, serial):
     with ComplianceClient(server, token, cert=ca_bytes) as client:
         result = client.get_config(serial)
     if result["errors"]:
-        raise FetchError(f"get_config failed: {'; '.join(result['errors'])}")
+        raise ServerError(result["errors"])
     if not result["config"]:
         raise FetchError(f"empty running config returned for {serial}")
     return result["config"]
@@ -429,6 +438,8 @@ def run(args, base_dir=None):
                              "pass --fixup-rules RULES.yml or create the user default rules file")
         if path is not None:
             rules = load_fixup_rules(path)
+    if args.no_originals:  # before any Docker or CloudVision access
+        check_earlier_originals(args.output_dir)
     image = args.image
     if args.lab_name and image is None:  # pick images by EOS version: list them before collecting
         try:
@@ -580,13 +591,17 @@ def write_lab_only(server, token, ca_bytes, device, name, rules, output, verbose
 
     Returns ("written", None), or (stage, reason) for the stage that failed:
     "retrieval", "fixup" or "write". The original text is never written, and the
-    reason never contains the text of an unexpected exception, which might quote
-    config text: only its type is named."""
+    reason never contains text that might quote config text: CloudVision's error
+    text or the message of an unexpected exception. Those are named by count or
+    type only. ddnetmirror's own messages (e.g. a path that already exists) are kept."""
     serial = device.key.device_id
     version = device.software_version or "unknown"
     try:
         config = fetch_running_config(server, token, ca_bytes, serial)
-    except FetchError as exc:
+    except ServerError as exc:
+        return "retrieval", (f"retrieval failed: CloudVision get_config returned {exc.count} "
+                             "error(s) (text not shown with --no-originals)")
+    except FetchError as exc:  # ddnetmirror's own message, e.g. an empty config
         return "retrieval", exc
     except Exception as exc:  # e.g. a client library error: its text is not shown
         return "retrieval", f"retrieval failed ({type(exc).__name__})"
@@ -601,8 +616,13 @@ def write_lab_only(server, token, ca_bytes, device, name, rules, output, verbose
         return "fixup", f"fixup failed, nothing written ({type(exc).__name__})"
     try:
         write_new_file(output, text, force)
-    except (FetchError, OSError) as exc:  # paths and system errors only
+    except FetchError as exc:  # ddnetmirror's own message about the path: actionable
         return "write", f"write failed: {exc}"
+    except OSError as exc:  # the system's error description only, never exc's other text
+        detail = f": {exc.strerror}" if exc.errno is not None and exc.strerror else ""
+        return "write", f"write failed ({type(exc).__name__}{detail})"
+    except Exception as exc:  # e.g. text that cannot be encoded: its message may quote it
+        return "write", f"write failed ({type(exc).__name__})"
     print(f"wrote startup config for {shown(name)} with fixups to {shown(output)}")
     return "written", None
 
@@ -643,13 +663,11 @@ def collect_tag(
     no_originals (requires rules): each config is retrieved and fixed up in memory,
     and only the result is written to configs/lab; configs/original is neither
     created nor written. Original config directories of earlier runs are left as
-    they are, with a warning. Only a device whose lab config was written in this
+    they are (run checks them first, see check_earlier_originals). Only a device whose lab config was written in this
     run is a node: an existing file of a device that fails is never counted.
     """
     text = selected_tag[0]
     token = conn[2]
-    if no_originals:
-        warn_earlier_originals(output_dir)
     device_ids = find_tagged_device_ids(conn, selected_tag, exclude)
     print(f"selected {len(device_ids)} device{'s' * (len(device_ids) != 1)} with tag {text}")
     original_dir = os.path.join(output_dir, ORIGINAL)
@@ -778,17 +796,38 @@ def collect_tag(
     return complete
 
 
-def warn_earlier_originals(output_dir):
-    """--no-originals: warn about original config directories left by earlier runs.
+def check_earlier_originals(output_dir):
+    """--no-originals: warn about original config directories left by earlier runs, and
+    refuse a configs/lab that is one of them or inside one (through symbolic links, or
+    as the same existing directory), where lab configs would land among the originals.
 
-    Only checks whether each directory path exists; never lists, reads or removes it."""
+    Only resolves and compares the paths; never lists, reads or removes a directory."""
+    lab = os.path.join(output_dir, LAB)
+    lab_real = os.path.realpath(lab)
     for sub in EARLIER_ORIGINALS:
         path = os.path.join(output_dir, sub)
-        if os.path.lexists(path):
-            print(f"warning: {shown(path)} exists from an earlier run; --no-originals does not "
-                  "write there, but leaves original configs already there in place (also with "
-                  "--force): remove them yourself if they must not stay on disk",
-                  file=sys.stderr)
+        if not os.path.lexists(path):
+            continue
+        print(f"warning: {shown(path)} exists from an earlier run; --no-originals does not "
+              "write there, but leaves original configs already there in place (also with "
+              "--force): remove them yourself if they must not stay on disk",
+              file=sys.stderr)
+        real = os.path.realpath(path)
+        if lab_real == real or lab_real.startswith(real.rstrip(os.sep) + os.sep) \
+                or same_directory(lab, path):
+            raise FetchError(
+                f"{shown(lab)} is the same directory as {shown(path)} or inside it (through a "
+                "symbolic link), so --no-originals would write lab configs among original "
+                f"configs. Nothing was fetched or written: the original configs in {shown(path)} "
+                f"remain in place. Make {shown(lab)} a separate directory or use a new --output-dir")
+
+
+def same_directory(a, b):
+    """True if a and b are existing directories with the same device and inode."""
+    try:
+        return os.path.isdir(a) and os.path.isdir(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def make_config_dirs(output_dir, subdirs):
@@ -1014,10 +1053,11 @@ def add_no_originals_argument(parser, extra=""):
         "--no-originals",
         action="store_true",
         help="with --lab-name and fixup rules (--fixup-rules or the user default): apply the "
-        "rules in memory and write only the fixed-up configs to DIR/configs/lab; no "
-        "DIR/configs/original is created or written. Original configs of earlier runs are "
-        "left in place with a warning (also with --force); remove them yourself. The fixed-up "
-        "configs are whatever your rules make of the originals: not a secrets sanitizer" + extra,
+        "rules in memory and write only the fixed-up configs to DIR/configs/lab. "
+        "DIR/configs/original is not created or written. Original configs of earlier runs "
+        "stay in place with a warning, also with --force, until you remove them yourself. "
+        "The fixed-up configs are whatever your rules make of the originals, so this is not "
+        "a secrets sanitizer." + extra,
     )
 
 

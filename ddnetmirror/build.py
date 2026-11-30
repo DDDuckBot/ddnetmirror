@@ -112,7 +112,7 @@ def build_parser(prog=None):
         f"{PROJECT_FILE} keys: server, name, tag (KEY=VALUE, a bare KEY or an expression, "
         "as for ddn fetch --tag); optional cacert, "
         "fixup-rules (a path or none), image, exclude-hosts (a list of hostnames, as for "
-        "ddn fetch --exclude-host), no-originals (true or false, default false; "
+        "ddn fetch --exclude-host), no-originals (true or false, default false, and "
         "--no-originals enables it either way). The token is read as for ddn fetch: "
         "--token-file, else CLOUDVISION_TOKEN, else the default token file.",
     )
@@ -125,8 +125,8 @@ def build_parser(prog=None):
         "safe for your lab",
     )
     fetch_config.add_no_originals_argument(
-        parser, f" (as ddn fetch --no-originals; default: no-originals in {PROJECT_FILE}, "
-        "else off)")
+        parser, f" Same as ddn fetch --no-originals. Without it, no-originals in {PROJECT_FILE} "
+        "applies, and the default is off.")
     return parser
 
 

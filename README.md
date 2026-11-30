@@ -362,13 +362,13 @@ lab1/
 
 - Each config is retrieved, the rules are applied in memory, and only the result is written to `configs/lab/<hostname>.cfg`, with the same mode, overwrite protection and `--force` replacement (temporary file and rename) as every generated file. `configs/original/` is not created.
 - It needs fixup rules: `--fixup-rules RULES.yml` or the [user default rules](#user-default-fixup-rules). Without any rules, with `--fixup-rules none`, with a bad rule file, with `--list` or without `--lab-name`, it is refused before anything is fetched.
-- A device that fails is reported and left out of the topology as usual, and nothing is written for it: no original, no partial file. Its failure reason names the failed step (retrieval, fixup or write); an unexpected error from a library or a fixup is named by its type only, so its message cannot quote config text. The summary counts each step:
+- A device that fails is reported and left out of the topology as usual, and nothing is written for it: no original, no partial file. Its failure reason names the failed step (retrieval, fixup or write). Text that could quote config text is not shown: CloudVision `get_config` errors are only counted, and an unexpected error from a library, a fixup or a write is named by its type (and, for a system error, its description such as `No space left on device`). ddnetmirror's own messages, such as a path that already exists, are shown in full. The summary counts each step:
 
   ```
   retrieved 4 of 4 devices with tag site=lab (originals not saved: --no-originals); 0 failed
   fixed up 4 of 4 retrieved configs; wrote 4 of 4 into lab1/configs/lab; 0 fixup failed, 0 write failed
   ```
-- **Retention: existing originals are kept.** `--no-originals` never reads, replaces or removes original configs that are already on disk, also with `--force`. If the output directory has a `configs/original/` (or the older `configs/collected/`) from an earlier run, it warns that the directory is still there; remove it yourself if those configs must not stay on disk. With `--force`, a device that fails keeps its earlier `configs/lab/<hostname>.cfg`, which is not in the new topology.
+- **Retention: existing originals are kept.** `--no-originals` never reads, replaces or removes original configs that are already on disk, also with `--force`. If the output directory has a `configs/original/` (or the older `configs/collected/`) from an earlier run, it warns that the directory is still there; remove it yourself if those configs must not stay on disk. If `configs/lab` is, or resolves through a symbolic link to, one of those directories or a directory inside one, the run is refused before anything is fetched, so lab configs never land among the kept originals. With `--force`, a device that fails keeps its earlier `configs/lab/<hostname>.cfg`, which is not in the new topology.
 - **Not a secrets sanitizer.** The lab configs contain everything your rules leave in place. Treat them like the originals.
 
 For `ddn build`, pass `ddn build --no-originals` or set `no-originals: true` in `ddnetmirror.yml`.
