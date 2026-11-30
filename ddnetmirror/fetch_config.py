@@ -19,9 +19,12 @@ from ddnetmirror import fixup, images, lldp, topology
 from ddnetmirror.output import FetchError, ensure_absent, shown, write_new_file
 
 TOKEN_ENV = "CLOUDVISION_TOKEN"
-# under --output-dir: original (unchanged) configs always, lab configs (fixed-up copies used as
-# startup configs) with fixup rules
+# under --output-dir: original (unchanged) configs unless --no-originals, lab configs
+# (fixed-up copies used as startup configs) with fixup rules
 ORIGINAL, LAB = "configs/original", "configs/lab"
+# original config directories of earlier runs: --no-originals only warns that they remain
+# (configs/collected: name used by older versions); never read, written or removed
+EARLIER_ORIGINALS = (ORIGINAL, "configs/collected")
 RPC_TIMEOUT = 30
 
 
@@ -421,6 +424,9 @@ def run(args, base_dir=None):
     if args.lab_name:  # fixups exist only for a generated lab
         path, source = resolve_fixup_rules(args.fixup_rules, base_dir)
         print(f"fixup rules: {'none' if path is None else path} ({source})")
+        if path is None and args.no_originals:
+            raise FetchError(f"--no-originals requires fixup rules, but none are in use ({source}); "
+                             "pass --fixup-rules RULES.yml or create the user default rules file")
         if path is not None:
             rules = load_fixup_rules(path)
     image = args.image
@@ -452,7 +458,7 @@ def run(args, base_dir=None):
             ensure_absent(topology_path(args.output_dir, args.lab_name), args.force)
         return collect_tag(
             conn, server, ca_bytes, args.tag, args.output_dir, args.lldp, lab, rules, args.verbose,
-            args.force, args.exclude_host,
+            args.force, args.exclude_host, args.no_originals,
         )
 
     if by_hostname:
@@ -568,13 +574,46 @@ def fetch_and_write(server, token, ca_bytes, device, name, output, force=False):
     return config
 
 
+def write_lab_only(server, token, ca_bytes, device, name, rules, output, verbose, force):
+    """--no-originals: retrieve one config, apply the fixup rules in memory and write
+    only the result to output (atomically with force, as every generated file).
+
+    Returns ("written", None), or (stage, reason) for the stage that failed:
+    "retrieval", "fixup" or "write". The original text is never written, and the
+    reason never contains the text of an unexpected exception, which might quote
+    config text: only its type is named."""
+    serial = device.key.device_id
+    version = device.software_version or "unknown"
+    try:
+        config = fetch_running_config(server, token, ca_bytes, serial)
+    except FetchError as exc:
+        return "retrieval", exc
+    except Exception as exc:  # e.g. a client library error: its text is not shown
+        return "retrieval", f"retrieval failed ({type(exc).__name__})"
+    print(f"retrieved running config for {shown(name)} ({shown(serial)}, EOS {shown(version)}); "
+          "original not saved")
+    report = (lambda line: print(f"fixup {shown(name)}: {line}")) if verbose else (lambda _: None)
+    try:
+        text = fixup.apply_rules(rules, config, report=report, verbose=verbose)
+    except fixup.RuleError as exc:  # names the rule only, never config text
+        return "fixup", f"fixup failed, nothing written: {exc}"
+    except Exception as exc:
+        return "fixup", f"fixup failed, nothing written ({type(exc).__name__})"
+    try:
+        write_new_file(output, text, force)
+    except (FetchError, OSError) as exc:  # paths and system errors only
+        return "write", f"write failed: {exc}"
+    print(f"wrote startup config for {shown(name)} with fixups to {shown(output)}")
+    return "written", None
+
+
 def topology_path(output_dir, lab_name):
     return os.path.join(output_dir, f"{lab_name}.clab.yml")
 
 
 def collect_tag(
     conn, server, ca_bytes, selected_tag, output_dir, report_lldp=False, lab=None, rules=None,
-    verbose=False, force=False, exclude=(),
+    verbose=False, force=False, exclude=(), no_originals=False,
 ):
     """Collect every device selected by the parsed --tag into output_dir, sequentially.
 
@@ -587,7 +626,7 @@ def collect_tag(
     Containerlab topology for the saved configs (requires report_lldp); image is
     an image name (--image) or an images.Selector (the default).
 
-    Originals always go to output_dir/configs/original. With fixup rules, a
+    Originals go to output_dir/configs/original (unless no_originals). With fixup rules, a
     transformed copy of each goes to output_dir/configs/lab; the topology
     then lists only devices with a startup config. A device whose fixup fails keeps its original and counts as
     failed. verbose prints per-device, per-rule fixup counts.
@@ -600,14 +639,25 @@ def collect_tag(
     are not restored: there is no rollback. Other files are never looked at.
 
     exclude: --exclude-host hostnames, dropped before anything is collected.
+
+    no_originals (requires rules): each config is retrieved and fixed up in memory,
+    and only the result is written to configs/lab; configs/original is neither
+    created nor written. Original config directories of earlier runs are left as
+    they are, with a warning. Only a device whose lab config was written in this
+    run is a node: an existing file of a device that fails is never counted.
     """
     text = selected_tag[0]
     token = conn[2]
+    if no_originals:
+        warn_earlier_originals(output_dir)
     device_ids = find_tagged_device_ids(conn, selected_tag, exclude)
     print(f"selected {len(device_ids)} device{'s' * (len(device_ids) != 1)} with tag {text}")
     original_dir = os.path.join(output_dir, ORIGINAL)
-    make_config_dirs(output_dir, [ORIGINAL] + ([LAB] if rules else []))
-    failures, fixup_failures = [], []
+    if no_originals:
+        make_config_dirs(output_dir, [LAB])
+    else:
+        make_config_dirs(output_dir, [ORIGINAL] + ([LAB] if rules else []))
+    failures, fixup_failures, write_failures = [], [], []
     startup = None if rules is None else set()  # names with a startup config
 
     def fail(name, reason, into=failures):
@@ -633,6 +683,25 @@ def collect_tag(
             if [n.casefold() for n in names].count(name.casefold()) > 1:
                 raise FetchError(f"hostname {name!r} is shared by several tagged devices "
                                  "(compared ignoring case)")
+            if no_originals:
+                output = os.path.join(output_dir, LAB, f"{name}.cfg")
+                ensure_absent(output, force)  # before retrieval: nothing fetched for nothing
+        except (FetchError, OSError) as exc:
+            fail(label_for_report, exc)
+            continue
+        if no_originals:
+            outcome, reason = write_lab_only(
+                server, token, ca_bytes, device, name, rules, output, verbose, force)
+            if outcome != "retrieval":
+                written += 1  # retrieved
+            if outcome == "written":  # only files written in this run are outputs
+                saved[name] = device
+                startup.add(name)
+            else:
+                into = {"retrieval": failures, "fixup": fixup_failures, "write": write_failures}
+                fail(label_for_report, reason, into[outcome])
+            continue
+        try:
             output = os.path.join(original_dir, f"{name}.cfg")
             ensure_absent(output, force)
             config = fetch_and_write(server, token, ca_bytes, device, name, output, force)
@@ -649,11 +718,19 @@ def collect_tag(
             except Exception as exc:  # the original stays; only this device is affected
                 fail(label_for_report, f"fixup failed, original kept: {exc}", fixup_failures)
 
-    print(
-        f"collected {written} of {len(device_ids)} devices with tag {text} "
-        f"into {original_dir}; {len(failures)} failed"
-    )
-    if rules:
+    if no_originals:
+        fixed = written - len(fixup_failures)
+        print(f"retrieved {written} of {len(device_ids)} devices with tag {text} "
+              f"(originals not saved: --no-originals); {len(failures)} failed")
+        print(f"fixed up {fixed} of {written} retrieved configs; wrote {len(startup)} of {fixed} "
+              f"into {os.path.join(output_dir, LAB)}; {len(fixup_failures)} fixup failed, "
+              f"{len(write_failures)} write failed")
+    else:
+        print(
+            f"collected {written} of {len(device_ids)} devices with tag {text} "
+            f"into {original_dir}; {len(failures)} failed"
+        )
+    if rules and not no_originals:
         print(f"wrote {len(startup)} of {written} startup configs with fixups into "
               f"{os.path.join(output_dir, LAB)}; {len(fixup_failures)} failed")
     links, lldp_available, unavailable = None, False, []
@@ -682,7 +759,7 @@ def collect_tag(
         elif links is not None and not lldp_available:
             what = f"all {len(devices)} queried devices" if devices else "any device (none queried)"
             print(f"error: LLDP data unavailable for {what}; no links are known", file=sys.stderr)
-    complete = not failures and not fixup_failures
+    complete = not failures and not fixup_failures and not write_failures
     if report_lldp and (links is None or not lldp_available or unavailable or no_hostname):
         complete = False
     if lab:
@@ -699,6 +776,19 @@ def collect_tag(
                       "not match the configs written now", file=sys.stderr)
         return written_topology and complete
     return complete
+
+
+def warn_earlier_originals(output_dir):
+    """--no-originals: warn about original config directories left by earlier runs.
+
+    Only checks whether each directory path exists; never lists, reads or removes it."""
+    for sub in EARLIER_ORIGINALS:
+        path = os.path.join(output_dir, sub)
+        if os.path.lexists(path):
+            print(f"warning: {shown(path)} exists from an earlier run; --no-originals does not "
+                  "write there, but leaves original configs already there in place (also with "
+                  "--force): remove them yourself if they must not stay on disk",
+                  file=sys.stderr)
 
 
 def make_config_dirs(output_dir, subdirs):
@@ -875,7 +965,7 @@ def build_parser(prog=None):
     outputs.add_argument(
         "--output-dir",
         help="with --tag: collect every device with the tag into DIR/configs/original "
-        "as <hostname>.cfg, unchanged",
+        "as <hostname>.cfg, unchanged (none with --no-originals)",
     )
     parser.add_argument(
         "--lldp",
@@ -914,13 +1004,27 @@ def build_parser(prog=None):
         help="with --output-dir: replace existing generated files (original and lab "
         "configs, topology) instead of refusing; no backups, other files untouched",
     )
+    add_no_originals_argument(parser)
     return parser
+
+
+def add_no_originals_argument(parser, extra=""):
+    """--no-originals, shared by ddn fetch and ddn build."""
+    parser.add_argument(
+        "--no-originals",
+        action="store_true",
+        help="with --lab-name and fixup rules (--fixup-rules or the user default): apply the "
+        "rules in memory and write only the fixed-up configs to DIR/configs/lab; no "
+        "DIR/configs/original is created or written. Original configs of earlier runs are "
+        "left in place with a warning (also with --force); remove them yourself. The fixed-up "
+        "configs are whatever your rules make of the originals: not a secrets sanitizer" + extra,
+    )
 
 
 LIST_EXCLUDES = {  # collection-only options: option -> argparse dest
     "--output": "output", "--output-dir": "output_dir", "--lldp": "lldp",
     "--lab-name": "lab_name", "--image": "image", "--fixup-rules": "fixup_rules",
-    "--verbose": "verbose", "--force": "force",
+    "--verbose": "verbose", "--force": "force", "--no-originals": "no_originals",
 }
 
 
@@ -962,6 +1066,11 @@ def main(argv=None, prog=None, base_dir=None):
         parser.error("--token-file must not be empty")
     if args.force and not args.output_dir:
         parser.error("--force requires --tag and --output-dir")
+    if args.no_originals and not args.lab_name:
+        parser.error("--no-originals requires --lab-name, --tag, --output-dir, --lldp and "
+                     "fixup rules")
+    if args.no_originals and args.fixup_rules == NO_FIXUPS:
+        parser.error("--no-originals requires fixup rules; --fixup-rules none disables them")
     try:
         complete = run(args, base_dir)
     except (FetchError, OSError) as exc:

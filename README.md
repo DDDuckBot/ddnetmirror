@@ -23,6 +23,8 @@ That is the tested scope, not a compatibility guarantee: other CloudVision relea
 
 Saved running configs are real device configs. They can contain hashed credentials, keys and other secrets. ddnetmirror creates them with mode 0600. Keep them out of public repositories, issues and pull requests, and use synthetic data when reporting a bug.
 
+The same applies to fixed-up lab configs: they are what your rules make of the originals, so they keep everything your rules do not change. [`--no-originals`](#lab-configs-only---no-originals) only avoids writing the unchanged originals; it does not sanitize secrets.
+
 ## Prerequisites
 
 - **Linux with Python ≥ 3.10.**
@@ -342,6 +344,35 @@ By default nothing is ever overwritten, so the usual way to refresh a lab is a n
 - If the new topology is not written (refused, or its write fails), an existing `lab1.clab.yml` is left as it is, with a warning that it is from an earlier run and may not match the configs just written.
 - `--force` only writes files. It never touches a running lab: destroy and redeploy it yourself with Containerlab.
 
+### Lab configs only: `--no-originals`
+
+By default the unchanged originals are always written to `configs/original/` before the fixup rules are applied. If you only want the fixed-up configs on disk, add `--no-originals` (only when generating a topology with fixup rules):
+
+```sh
+.venv/bin/ddn fetch --server www.arista.io --tag site=lab --output-dir lab1 --lldp \
+    --lab-name lab1 --image ceos:4.35.7.2M --fixup-rules rules.yml --no-originals
+```
+
+```
+lab1/
+├── configs/
+│   └── lab/         leaf1.cfg  leaf2.cfg  spine1.cfg  spine2.cfg   # rules.yml applied; no configs/original/
+└── lab1.clab.yml                                                  # references configs/lab/
+```
+
+- Each config is retrieved, the rules are applied in memory, and only the result is written to `configs/lab/<hostname>.cfg`, with the same mode, overwrite protection and `--force` replacement (temporary file and rename) as every generated file. `configs/original/` is not created.
+- It needs fixup rules: `--fixup-rules RULES.yml` or the [user default rules](#user-default-fixup-rules). Without any rules, with `--fixup-rules none`, with a bad rule file, with `--list` or without `--lab-name`, it is refused before anything is fetched.
+- A device that fails is reported and left out of the topology as usual, and nothing is written for it: no original, no partial file. Its failure reason names the failed step (retrieval, fixup or write); an unexpected error from a library or a fixup is named by its type only, so its message cannot quote config text. The summary counts each step:
+
+  ```
+  retrieved 4 of 4 devices with tag site=lab (originals not saved: --no-originals); 0 failed
+  fixed up 4 of 4 retrieved configs; wrote 4 of 4 into lab1/configs/lab; 0 fixup failed, 0 write failed
+  ```
+- **Retention: existing originals are kept.** `--no-originals` never reads, replaces or removes original configs that are already on disk, also with `--force`. If the output directory has a `configs/original/` (or the older `configs/collected/`) from an earlier run, it warns that the directory is still there; remove it yourself if those configs must not stay on disk. With `--force`, a device that fails keeps its earlier `configs/lab/<hostname>.cfg`, which is not in the new topology.
+- **Not a secrets sanitizer.** The lab configs contain everything your rules leave in place. Treat them like the originals.
+
+For `ddn build`, pass `ddn build --no-originals` or set `no-originals: true` in `ddnetmirror.yml`.
+
 ## One command: `ddn build`
 
 A lab project is a directory with a `ddnetmirror.yml`:
@@ -358,6 +389,7 @@ tag: site=lab             # device tag KEY=VALUE, a bare KEY, or a tag expressio
 # exclude-hosts:          # hostnames to leave out of the tag selection (as ddn fetch --exclude-host)
 #   - leaf03
 #   - leaf04
+# no-originals: true      # write only fixed-up configs, no configs/original/ (true or false; default false)
 ```
 
 ```sh
@@ -366,7 +398,7 @@ cd ~/labs/fabric && ddn build
 
 `ddn build` does this:
 1. **Validates the project file.** Unknown keys are refused, and so is a token or token file: the token comes from `--token-file PATH` on the `ddn build` command line, `CLOUDVISION_TOKEN` or the default [token file](#token-file), as for `ddn fetch`. Reading the file runs nothing.
-2. **Generates the project's files** in this directory, exactly like `ddn fetch --tag TAG --output-dir . --lldp --lab-name NAME` (plus one `--exclude-host` per `exclude-hosts` entry): `configs/original/`, `configs/lab/` (with fixup rules) and `NAME.clab.yml`. Other files are untouched.
+2. **Generates the project's files** in this directory, exactly like `ddn fetch --tag TAG --output-dir . --lldp --lab-name NAME` (plus one `--exclude-host` per `exclude-hosts` entry): `configs/original/`, `configs/lab/` (with fixup rules) and `NAME.clab.yml`. Other files are untouched. With `ddn build --no-originals`, or otherwise `no-originals: true` in the project file, it adds [`--no-originals`](#lab-configs-only---no-originals): no `configs/original/` is written. `no-originals` must be `true` or `false` (default `false`); `--no-originals` on the command line turns it on even when the file says `false`.
 3. **Prints the deploy command** when the topology is complete, as `ddn fetch` does ([above](#from-cloudvision-to-containerlab)). It deploys nothing; its exit status is that of the generation.
 
 Inspect `ddnetmirror.yml` before running `ddn build` in a project you did not create: its `server` is the CloudVision endpoint that receives your token, and its `cacert` can set the CA bundle used to trust that endpoint.
@@ -486,7 +518,7 @@ Rules are plain text editing:
 - **Nothing half-written.** A failed retrieval or write leaves no partial file.
 - **Partial success.** With `--output-dir`, one device failing (retrieval, unsafe or duplicate hostname, fixup) does not stop the others:
   - each failure is reported as `failed: <hostname> (<serial>): <reason>`, or with only the device ID when the device can't be looked up, e.g. `failed: SN-LEAF1: no device with device_id 'SN-LEAF1' (tag site=lab) in inventory`;
-  - a device whose fixup fails keeps its original config but gets no startup file and no node;
+  - a device whose fixup fails keeps its original config but gets no startup file and no node (with [`--no-originals`](#lab-configs-only---no-originals), nothing is written for it);
   - the topology contains only the devices that have configs, and links between them;
   - the topology is marked `# INCOMPLETE: …` in its header.
 - **Missing LLDP data.** A device whose LLDP query fails, or returns no LLDP state at all, is reported (`LLDP data unavailable for …`); its links are missing from the report and the topology, whose header names it in an `# INCOMPLETE: …` line. A device that reports LLDP but has no neighbours is fine.
