@@ -143,6 +143,18 @@
 #  match: '^daemon ExampleAgent$'
 #  regex: true
 
+# delete-block with end: for blocks whose body is not indented. Removes each
+# line matching "match" through the first later line matching "end",
+# inclusive, whatever the indentation in between. Here: every EOS banner,
+# whose text ends at an "EOF" line. With "regex: true" both fields are
+# regexes; without it "end" must equal a whole line. If an opening line has
+# no "end" line after it, the rule fails for that device and no startup
+# config is written for it.
+#- op: delete-block
+#  match: '^banner\s+'
+#  end: '^EOF\s*$'
+#  regex: true
+
 # insert-if-missing: adds the text verbatim only if no line matches "match".
 # With "before" it goes just above the one line that matches "before" (here
 # the final "end"); without "before" it is appended at the end of the file,

@@ -52,6 +52,10 @@
 
 `ddn fixup --check {{rules.yml}}`
 
+- Validate a banner-removal rule file (`delete-block` with an `end` delimiter such as `'^EOF\s*$'`) before using it:
+
+`ddn fixup --check {{banner-rules.yml}}`
+
 - Generate the lab described by `ddnetmirror.yml` in the current directory (prints the `containerlab deploy` command to run):
 
 `ddn build`

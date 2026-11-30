@@ -396,6 +396,9 @@ COOKBOOK_SAMPLE = (
     "interface Ethernet1\n"
     "   description uplink\n"
     "!\n"
+    "banner login\n"
+    "Synthetic production notice.\n"
+    "EOF\n"
     "end\n"
 )
 
@@ -423,3 +426,92 @@ def test_cookbook_recipes_uncommented_apply_as_documented():
         "!\n"
         "end\n"
     )
+
+
+EOS_BANNER_RULE = """
+- op: delete-block
+  match: '^banner\\s+'
+  end: '^EOF\\s*$'
+  regex: true
+"""
+
+
+def test_delete_block_with_end_removes_unindented_banner_through_terminator():
+    text = (
+        "hostname leaf1\r\n"
+        "banner motd\n"  # mixed endings: untouched lines keep theirs
+        "Synthetic banner text\r\n"
+        "\n"
+        "banner login again\n"  # an embedded opening line does not change the boundary
+        "  indented text\n"
+        "EOF\r\n"
+        "!\n"
+        "banner login\r\n"
+        "second\r\n"
+        "EOF \r\n"
+        "end"  # no final newline
+    )
+    assert apply(EOS_BANNER_RULE, text) == "hostname leaf1\r\n!\nend"
+
+
+def test_delete_block_literal_end_must_equal_a_whole_line_and_match_stays_a_substring():
+    text = "hostname leaf1\nbanner motd\nsee ! EOF here\nEOF\r\nEOF\n!\n"
+    rules = "- {op: delete-block, match: 'banner', end: EOF}"
+    # "see ! EOF here" contains EOF but is not the whole line; the first "EOF" ends the block
+    assert apply(rules, text) == "hostname leaf1\nEOF\n!\n"
+
+
+def test_delete_block_with_end_and_no_opening_is_a_no_op():
+    text = "hostname leaf1\r\nEOF\r\nend"
+    assert apply(EOS_BANNER_RULE, text) == text
+
+
+@pytest.mark.parametrize("text, block", [
+    ("hostname leaf1\nbanner motd\nsecret-ish text\n", 1),
+    ("banner motd\nfirst\nEOF\n!\nbanner login\nsecret-ish text\n!\nend", 2),
+])
+def test_delete_block_with_unterminated_block_fails_the_transformation(text, block):
+    with pytest.raises(fixup.RuleError) as exc:
+        apply(EOS_BANNER_RULE, text)
+
+    message = str(exc.value)
+    assert message == (f"rule 1 delete-block: block {block} has no line matching end "
+                       "'^EOF\\\\s*$' after its opening line; nothing written")
+    assert not any(config in message for config in ("motd", "login", "first", "secret-ish"))
+
+
+def test_unterminated_block_fails_cli_without_writing_or_changing_output(tmp_path, capsys):
+    (tmp_path / "in.cfg").write_text("hostname leaf1\nbanner motd\nEOF\nbanner login\nsecret-ish text\n")
+    (tmp_path / "rules.yml").write_text(EOS_BANNER_RULE)
+    args = [str(tmp_path / "in.cfg"), "--rules", str(tmp_path / "rules.yml")]
+
+    assert fixup.main(args + ["--output", str(tmp_path / "new.cfg")]) == 1
+    assert not (tmp_path / "new.cfg").exists()
+
+    (tmp_path / "old.cfg").write_text("previous output\n")
+    assert fixup.main(args + ["--output", str(tmp_path / "old.cfg"), "--verbose"]) == 1
+    assert (tmp_path / "old.cfg").read_text() == "previous output\n"
+
+    out, err = capsys.readouterr()
+    assert "wrote" not in out
+    assert err.count("rule 1 delete-block: block 2 has no line matching end") == 2
+    assert "secret-ish" not in out + err and "banner login" not in out + err
+
+
+@pytest.mark.parametrize("rule, message", [
+    ("{op: delete-block, match: x, end: ''}", "rule 1 (delete-block): end must be a non-empty string"),
+    ("{op: delete-block, match: x, end: [EOF]}", "rule 1 (delete-block): end must be a non-empty string"),
+    ("{op: delete-block, match: x, end: 3}", "rule 1 (delete-block): end must be a non-empty string"),
+    ("{op: delete-block, match: x, end: '(', regex: true}", "rule 1 (delete-block): invalid end regex '('"),
+    ("{op: delete-block, match: '(', end: EOF, regex: true}", "rule 1 (delete-block): invalid regex '('"),
+    ("{op: delete-line, match: x, end: EOF}", "rule 1 (delete-line): unknown field end"),
+    ("{op: replace, match: x, with: y, end: EOF}", "rule 1 (replace): unknown field end"),
+    ("{op: insert-if-missing, match: x, text: y, end: EOF}", "rule 1 (insert-if-missing): unknown field end"),
+    ("{op: collapse-separators, end: EOF}", "rule 1 (collapse-separators): unknown field end"),
+])
+def test_bad_end_field_is_rejected_at_load(tmp_path, capsys, rule, message):
+    (tmp_path / "rules.yml").write_text(f"- {rule}\n")
+
+    assert fixup.main(["--check", str(tmp_path / "rules.yml")]) == 1
+
+    assert message in capsys.readouterr().err

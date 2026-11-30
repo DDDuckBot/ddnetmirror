@@ -14,7 +14,9 @@ config file to read (UTF\-8)
 .SH OPTIONS
 .TP
 \fB\-\-rules\fR \fI\,RULES\/\fR
-YAML rule file
+YAML rule file. A delete\-block rule may set an optional end delimiter to
+remove each matching line through the next line matching end (e.g. a banner
+through EOF)
 
 .TP
 \fB\-\-output\fR \fI\,OUTPUT\/\fR

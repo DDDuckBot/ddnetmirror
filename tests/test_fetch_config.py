@@ -1131,6 +1131,28 @@ def test_insert_before_anchor_in_fetch_workflow(batch, tmp_path, capsys):
             "before '^end$' matches 2 lines") in capsys.readouterr().err
 
 
+def test_unterminated_delete_block_keeps_previous_startup_config(batch, tmp_path, capsys):
+    batch["lldp"] = {"SN1": [nbr("Ethernet1", "spine1", "Ethernet49/1")], "SN3": [port("Ethernet49/1")]}
+    for serial in batch["serials"]:
+        batch["results"][serial]["config"] = f"! {serial}\r\nbanner motd\nhello\r\nEOF\r\nend"
+    batch["results"]["SN2"]["config"] = "! SN2\r\nbanner motd\r\nsecret-ish text\r\nend"
+    startup = tmp_path / "lab" / "configs" / "lab"
+    startup.mkdir(parents=True)
+    (startup / "leaf2.cfg").write_text("previous startup config")
+    rules = "- {op: delete-block, match: '^banner\\s+', end: '^EOF\\s*$', regex: true}\n"
+
+    assert run_fixups(tmp_path, rules, "--force") == 1
+
+    assert (startup / "leaf1.cfg").read_bytes() == b"! SN1\r\nend"
+    assert (startup / "leaf2.cfg").read_text() == "previous startup config"
+    assert (tmp_path / "lab" / "configs" / "original" / "leaf2.cfg").read_bytes() == (
+        b"! SN2\r\nbanner motd\r\nsecret-ish text\r\nend")
+    out, err = capsys.readouterr()
+    assert ("failed: leaf2 (SN2): fixup failed, original kept: rule 1 delete-block: "
+            "block 1 has no line matching end") in err
+    assert "secret-ish" not in out + err and "motd" not in out + err
+
+
 @pytest.mark.parametrize(
     "rules, message",
     [
