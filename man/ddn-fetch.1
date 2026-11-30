@@ -91,11 +91,11 @@ topology) instead of refusing; no backups, other files untouched
 .TP
 \fB\-\-no\-originals\fR
 with \-\-lab\-name and fixup rules (\-\-fixup\-rules or the user default): apply the
-rules in memory and write only the fixed\-up configs to DIR/configs/lab; no
-DIR/configs/original is created or written. Original configs of earlier runs
-are left in place with a warning (also with \-\-force); remove them yourself.
-The fixed\-up configs are whatever your rules make of the originals: not a
-secrets sanitizer
+rules in memory and write only the fixed\-up configs to DIR/configs/lab.
+DIR/configs/original is not created or written. Original configs of earlier
+runs stay in place with a warning, also with \-\-force, until you remove them
+yourself. The fixed\-up configs are whatever your rules make of the originals,
+so this is not a secrets sanitizer.
 
 .SH DISTRIBUTION
 The latest version of ddnetmirror may be downloaded from
