@@ -2203,3 +2203,79 @@ def test_no_originals_writes_through_a_lab_symlink_to_an_unrelated_directory(
     assert (configs / "original" / "leaf1.cfg").read_text() == "earlier original"
     assert (elsewhere / "leaf1.cfg").read_bytes() == "! lab-SN1 café\r\nend".encode()
     assert "earlier run" in capsys.readouterr().err
+
+
+def mountinfo_line(mount_id, device, root, point):
+    def esc(path):
+        return str(path).replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+    return f"{mount_id} 1 {device} {esc(root)} {esc(point)} rw,relatime shared:1 - ext4 /dev/x rw\n"
+
+
+def bind_layout(tmp_path, monkeypatch, legacy, lab_device, lab_root):
+    """A real 'my lab' tree with configs/lab a plain directory, and a synthetic
+    mountinfo that mounts lab_root of lab_device at configs/lab (8:1 holds /)."""
+    out = tmp_path / "my lab"
+    sub = "collected" if legacy else "original"
+    originals = out / "configs" / sub
+    (originals / "sub").mkdir(parents=True)
+    (originals / "sub" / "leaf1.cfg").write_text("earlier original")
+    (out / "configs" / "lab").mkdir()
+    real = os.path.realpath(out)
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        mountinfo_line(20, "8:1", "/", "/")
+        + mountinfo_line(21, "0:30", "/", "/proc")
+        + mountinfo_line(22, lab_device, lab_root.format(out=real, sub=sub),
+                         os.path.join(real, "configs", "lab")))
+    monkeypatch.setattr(fetch_config, "MOUNTINFO", str(mountinfo))
+    return out, originals
+
+
+def run_in(out, *extra):
+    (out.parent / "rules.yml").write_text(FIXUP_RULES)
+    return cli.main(["fetch", "--server", "cv.example:443", "--tag", "site=lab",
+                     f"--output-dir={out}", "--lldp", "--lab-name", "lab1", "--image",
+                     "ceos:4.35.7.2M", f"--fixup-rules={out.parent / 'rules.yml'}",
+                     "--no-originals", *extra])
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("lab_root", ["{out}/configs/{sub}/sub", "{out}/configs/{sub}"])
+def test_no_originals_refuses_a_lab_directory_bind_mounted_from_originals(
+        batch, tmp_path, monkeypatch, capsys, legacy, lab_root):
+    out, originals = bind_layout(tmp_path, monkeypatch, legacy, "8:1", lab_root)
+    before = files(out)
+
+    assert run_in(out, "--force") == 1
+
+    assert files(out) == before  # earlier original unchanged, nothing written
+    assert batch["config_ids"] == [] and batch["tag_filters"] == [] and batch["filters"] == []
+    err = capsys.readouterr().err
+    assert f"warning: {originals} exists from an earlier run" in err
+    assert f"error: {out}/configs/lab is the same directory as {originals} or inside it" in err
+    assert f"the original configs in {originals} remain in place" in err
+
+
+@pytest.mark.parametrize("lab_device, lab_root", [
+    ("0:55", "{out}/configs/{sub}/sub"),  # same path on another filesystem
+    ("8:1", "{out}/configs/{sub}2"),  # sibling sharing a name prefix
+    ("8:1", "/srv/lab space"),  # unrelated directory
+])
+def test_no_originals_allows_unrelated_lab_mounts(
+        batch, tmp_path, monkeypatch, capsys, lab_device, lab_root):
+    batch["lldp"] = {"SN1": [port("Ethernet1")]}
+    out, originals = bind_layout(tmp_path, monkeypatch, False, lab_device, lab_root)
+
+    assert run_in(out, "--force") == 0
+
+    assert (originals / "sub" / "leaf1.cfg").read_text() == "earlier original"
+    assert (out / "configs" / "lab" / "leaf1.cfg").read_bytes() == "! lab-SN1 café\r\nend".encode()
+    assert "earlier run" in capsys.readouterr().err
+
+
+def test_no_originals_without_mountinfo_keeps_the_path_checks(batch, tmp_path, monkeypatch):
+    batch["lldp"] = {"SN1": [port("Ethernet1")]}
+    out, _ = bind_layout(tmp_path, monkeypatch, False, "8:1", "{out}/configs/{sub}/sub")
+    monkeypatch.setattr(fetch_config, "MOUNTINFO", str(tmp_path / "missing"))
+
+    assert run_in(out) == 0  # not Linux-visible: only realpath and samefile apply

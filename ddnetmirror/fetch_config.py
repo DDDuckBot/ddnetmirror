@@ -25,6 +25,8 @@ ORIGINAL, LAB = "configs/original", "configs/lab"
 # original config directories of earlier runs: --no-originals only warns that they remain
 # (configs/collected: name used by older versions); never read, written or removed
 EARLIER_ORIGINALS = (ORIGINAL, "configs/collected")
+# Linux mount table of this process: shows which filesystem directory a bind mount exposes
+MOUNTINFO = "/proc/self/mountinfo"
 RPC_TIMEOUT = 30
 
 
@@ -434,8 +436,8 @@ def run(args, base_dir=None):
         path, source = resolve_fixup_rules(args.fixup_rules, base_dir)
         print(f"fixup rules: {'none' if path is None else path} ({source})")
         if path is None and args.no_originals:
-            raise FetchError(f"--no-originals requires fixup rules, but none are in use ({source}); "
-                             "pass --fixup-rules RULES.yml or create the user default rules file")
+            raise FetchError(f"--no-originals requires fixup rules, but none are in use "
+                             f"({source}); pass --fixup-rules RULES.yml or create the user default rules file")
         if path is not None:
             rules = load_fixup_rules(path)
     if args.no_originals:  # before any Docker or CloudVision access
@@ -663,8 +665,9 @@ def collect_tag(
     no_originals (requires rules): each config is retrieved and fixed up in memory,
     and only the result is written to configs/lab; configs/original is neither
     created nor written. Original config directories of earlier runs are left as
-    they are (run checks them first, see check_earlier_originals). Only a device whose lab config was written in this
-    run is a node: an existing file of a device that fails is never counted.
+    they are (run checks them first, see check_earlier_originals). Only a device
+    whose lab config was written in this run is a node: an existing file of a
+    device that fails is never counted.
     """
     text = selected_tag[0]
     token = conn[2]
@@ -798,12 +801,15 @@ def collect_tag(
 
 def check_earlier_originals(output_dir):
     """--no-originals: warn about original config directories left by earlier runs, and
-    refuse a configs/lab that is one of them or inside one (through symbolic links, or
-    as the same existing directory), where lab configs would land among the originals.
+    refuse a configs/lab that is one of them or inside one, where lab configs would
+    land among the originals: through symbolic links, as the same existing directory,
+    or (on Linux, see bind_mount_alias) as a bind mount of one of them or of a
+    directory inside one.
 
     Only resolves and compares the paths; never lists, reads or removes a directory."""
     lab = os.path.join(output_dir, LAB)
     lab_real = os.path.realpath(lab)
+    mounts = []  # read at most once, only when needed
     for sub in EARLIER_ORIGINALS:
         path = os.path.join(output_dir, sub)
         if not os.path.lexists(path):
@@ -812,14 +818,63 @@ def check_earlier_originals(output_dir):
               "write there, but leaves original configs already there in place (also with "
               "--force): remove them yourself if they must not stay on disk",
               file=sys.stderr)
-        real = os.path.realpath(path)
-        if lab_real == real or lab_real.startswith(real.rstrip(os.sep) + os.sep) \
-                or same_directory(lab, path):
+        aliased = within(lab_real, os.path.realpath(path)) or same_directory(lab, path)
+        if not aliased and os.path.isdir(lab) and os.path.isdir(path):
+            if not mounts:
+                mounts.append(read_mounts())
+            aliased = bind_mount_alias(lab, path, mounts[0])
+        if aliased:
             raise FetchError(
                 f"{shown(lab)} is the same directory as {shown(path)} or inside it (through a "
-                "symbolic link), so --no-originals would write lab configs among original "
-                f"configs. Nothing was fetched or written: the original configs in {shown(path)} "
-                f"remain in place. Make {shown(lab)} a separate directory or use a new --output-dir")
+                "symbolic link or bind mount), so --no-originals would write lab configs among "
+                "original configs. Nothing was fetched or written: the original configs in "
+                f"{shown(path)} remain in place. Make {shown(lab)} a separate directory or use a "
+                "new --output-dir")
+
+
+def within(path, base):
+    """True if the absolute path is base or below it (whole path components)."""
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
+def read_mounts():
+    """Return [(mount point, major:minor, root)] from MOUNTINFO, with path escapes
+    such as \\040 (space) decoded, or None where it is unavailable (not Linux)."""
+    try:
+        with open(MOUNTINFO, "rb") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+
+    def path(field):
+        return os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), field))
+
+    return [(path(f[4]), f[2].decode("ascii", "replace"), path(f[3]))
+            for f in (line.split() for line in lines) if len(f) > 4]
+
+
+def filesystem_location(path, mounts):
+    """(major:minor, path inside that filesystem) of path's resolved location, from
+    the mount containing it (the deepest mount point, the last one listed if stacked)."""
+    real = os.path.realpath(path)
+    found = None
+    for point, device, root in mounts:
+        if within(real, point) and (found is None or len(point) >= len(found[0])):
+            found = (point, device, root)
+    if found is None:
+        return None
+    point, device, root = found
+    return device, os.path.normpath(os.path.join(root, os.path.relpath(real, point)))
+
+
+def bind_mount_alias(lab, originals, mounts):
+    """True if lab shows originals, or a directory inside it, of the same filesystem
+    (e.g. a bind mount of configs/original/sub at configs/lab). mounts: read_mounts();
+    None means unknown (no mountinfo), which only the path checks cover."""
+    if not mounts:
+        return False
+    a, b = filesystem_location(lab, mounts), filesystem_location(originals, mounts)
+    return a is not None and b is not None and a[0] == b[0] and within(a[1], b[1])
 
 
 def same_directory(a, b):
