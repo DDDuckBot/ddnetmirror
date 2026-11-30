@@ -44,9 +44,9 @@
 
 `ddn fixup {{lab1/configs/original/leaf1.cfg}} --rules {{rules.yml}} --output {{leaf1-lab.cfg}}`
 
-- Check a fixup rule file without reading or writing any config:
+- Check a rule file that removes banners (`delete-block` with an `end` delimiter) without reading or writing any config:
 
-`ddn fixup --check {{rules.yml}}`
+`ddn fixup --check {{banner-rules.yml}}`
 
 - Generate the lab described by `ddnetmirror.yml` in the current directory (prints the `containerlab deploy` command to run):
 

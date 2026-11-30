@@ -408,7 +408,7 @@ Check a rule file without touching any config:
 
 ### Example cookbook
 
-[`examples/fixups.yml`](examples/fixups.yml) is an annotated, opt-in rule file. It shows every operation, regex capture groups and `insert-if-missing` with `before`, plus two lab recipes: a hostname that follows the Containerlab node name (`hostname {{ .LongName }}`, which Containerlab fills in at deploy time) and a lab-only `admin`/`admin` local user. Every example rule is commented out. The one active rule changes nothing, so the file is valid as shipped. ddnetmirror never installs or applies this file on its own.
+[`examples/fixups.yml`](examples/fixups.yml) is an annotated, opt-in rule file. It shows every operation, regex capture groups, `delete-block` with `end` and `insert-if-missing` with `before`, plus two lab recipes: a hostname that follows the Containerlab node name (`hostname {{ .LongName }}`, which Containerlab fills in at deploy time) and a lab-only `admin`/`admin` local user. Every example rule is commented out. The one active rule changes nothing, so the file is valid as shipped. ddnetmirror never installs or applies this file on its own.
 
 To use it, copy it (for example to `rules.yml` in your lab directory, or to the [user default](#user-default-fixup-rules) path), remove the leading `#` from the recipe lines you want, edit them, then run `ddn fixup --check` and pass the file with `--fixup-rules` or `fixup-rules:` in `ddnetmirror.yml`.
 
@@ -434,7 +434,7 @@ A rule file is a YAML list, and rules run in order, each on the previous rule's 
 |---|---|---|
 | `replace` | `match`, `with` | Replaces matches in every line (regex mode uses `re.sub`, so `\1` works). |
 | `delete-line` | `match` | Removes matching lines only; their indented children stay. |
-| `delete-block` | `match` | Removes each matching line plus the following more-indented lines. The block ends at the next non-blank line with equal or lesser indentation, such as an unindented `!`, which is kept. |
+| `delete-block` | `match`, optional `end` | Removes each matching line plus the following more-indented lines. The block ends at the next non-blank line with equal or lesser indentation, such as an unindented `!`, which is kept. With `end`, removes each matching line through the first later line matching `end` instead (see below). |
 | `insert-if-missing` | `match`, `text`, optional `before` | If no line matches, appends `text` verbatim at the end of the file, or inserts it just before the one line matching `before`. |
 | `collapse-separators` | (none) | Merges each run of directly adjacent, unindented lines that are exactly `!` into one. Blank lines end a run; indented `!` lines and `!` comments (e.g. `! Command: show running-config`) are never touched. |
 
@@ -477,7 +477,19 @@ Rules are plain text editing:
   - `before` is checked only when nothing matches `match`; if the text is already there, nothing happens.
   - `regex` applies to both fields. With `regex: true`, `before` is a Python regex searched in each line, like `match`. Without it, `before` must equal a whole line (`before: end` matches `end` but not `! end of bgp`), whereas a literal `match` is a substring.
   - If `before` matches no line or more than one line, the rule fails with an error and no output is written for that file (with `ddn fetch`, that device's startup config; its collected original is kept).
-- A rule file is fully validated before use: unknown ops or fields, bad regexes (including `before`) and bad `\N` references are all rejected.
+- `delete-block` with `end`, for blocks whose body is not indented, such as an EOS banner ended by `EOF`:
+  - Example:
+    ```yaml
+    - op: delete-block
+      match: '^banner\s+'
+      end: '^EOF\s*$'
+      regex: true
+    ```
+  - Each opening line that matches `match` is removed together with every line up to and including the first later line that matches `end`. Indentation, blank lines and further opening lines inside the block do not change where it ends. The search then continues after that line, so every block is removed.
+  - `regex` applies to both fields, as with `before`: with `regex: true`, `end` is a Python regex searched in each line; without it, `end` must equal a whole line (`end: EOF` does not match `EOF ` or `! EOF`), whereas a literal `match` is a substring.
+  - No opening line means nothing happens. An opening line with no later `end` line fails the rule with an error naming the rule and its `end`, and no output is written for that file (with `ddn fetch`, that device's startup config, even with `--force`; its collected original is kept).
+  - Without `end`, `delete-block` works by indentation as described above. `end` is accepted only on `delete-block`.
+- A rule file is fully validated before use: unknown ops or fields, bad regexes (including `before` and `end`) and bad `\N` references are all rejected.
 - Every rule applies to every device. Rename hostnames with a `replace` rule if you want to; ddnetmirror never does it on its own.
 
 ## When things go wrong

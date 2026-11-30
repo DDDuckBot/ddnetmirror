@@ -16,7 +16,7 @@ from ddnetmirror.output import FetchError, write_new_file
 OPS = {
     "replace": ({"match", "with"}, {"regex"}),
     "delete-line": ({"match"}, {"regex"}),
-    "delete-block": ({"match"}, {"regex"}),
+    "delete-block": ({"match"}, {"regex", "end"}),
     "insert-if-missing": ({"match", "text"}, {"regex", "before"}),
     "collapse-separators": (set(), set()),
 }
@@ -53,21 +53,24 @@ class Rule:
         self.replacement = spec.get("with")
         self.text = spec.get("text")
         self.before = spec.get("before")
-        if "before" in spec and (not isinstance(self.before, str) or not self.before):
-            raise RuleError(f"{where} ({self.op}): before must be a non-empty string")
+        self.end = spec.get("end")
+        for field in ("before", "end"):
+            if field in spec and (not isinstance(spec[field], str) or not spec[field]):
+                raise RuleError(f"{where} ({self.op}): {field} must be a non-empty string")
         self.name = f"{where} {self.op}"
         if self.regex:
             try:
                 self.pattern = re.compile(self.match)
             except re.error as exc:
                 raise RuleError(f"{where} ({self.op}): invalid regex {self.match!r}: {exc}") from None
-            if self.before is not None:
-                try:
-                    self.before_pattern = re.compile(self.before)
-                except re.error as exc:
-                    raise RuleError(
-                        f"{where} ({self.op}): invalid before regex {self.before!r}: {exc}"
-                    ) from None
+            for field in ("before", "end"):
+                if spec.get(field) is not None:
+                    try:
+                        setattr(self, f"{field}_pattern", re.compile(spec[field]))
+                    except re.error as exc:
+                        raise RuleError(
+                            f"{where} ({self.op}): invalid {field} regex {spec[field]!r}: {exc}"
+                        ) from None
             if self.op == "replace":
                 try:
                     check_template(self.pattern, self.replacement)
@@ -86,6 +89,12 @@ class Rule:
         if self.regex:
             return self.before_pattern.search(content) is not None
         return content == self.before
+
+    def is_end(self, content):
+        """end: re.search with regex: true, else the whole line must equal it."""
+        if self.regex:
+            return self.end_pattern.search(content) is not None
+        return content == self.end
 
 
 def check_template(pattern, template):
@@ -127,7 +136,10 @@ def indent(content):
 
 
 def delete_blocks(rule, lines):
-    """Remove each matching line and its more-indented descendants."""
+    """Remove each matching line and its more-indented descendants, or with
+    end, each matching line through the first later line matching end."""
+    if rule.end is not None:
+        return delete_delimited_blocks(rule, lines)
     kept, removed, blocks, i = [], 0, 0, 0
     while i < len(lines):
         content = lines[i][0]
@@ -146,6 +158,29 @@ def delete_blocks(rule, lines):
         removed += end - i + 1
         blocks += 1
         i = end + 1  # trailing blank lines after the last descendant are kept
+    return kept, removed, f"{blocks} block(s) removed"
+
+
+def delete_delimited_blocks(rule, lines):
+    """Remove each opening line through the first later end line, inclusive.
+
+    Indentation, blank lines and further opening lines inside a block do not
+    move its end. An opening line with no later end line fails the rule, so
+    no output is written; the error names only the rule and its end field.
+    """
+    kept, removed, blocks, i = [], 0, 0, 0
+    while i < len(lines):
+        if not rule.matches(lines[i][0]):
+            kept.append(lines[i])
+            i += 1
+            continue
+        end = next((j for j in range(i + 1, len(lines)) if rule.is_end(lines[j][0])), None)
+        if end is None:
+            raise RuleError(f"{rule.name}: block {blocks + 1} has no line matching end "
+                            f"{rule.end!r} after its opening line; nothing written")
+        removed += end - i + 1
+        blocks += 1
+        i = end + 1
     return kept, removed, f"{blocks} block(s) removed"
 
 
@@ -228,7 +263,11 @@ def build_parser(prog=None):
         "The input is never modified; the output is a new file."
     )
     parser.add_argument("input", nargs="?", help="config file to read (UTF-8)")
-    parser.add_argument("--rules", help="YAML rule file")
+    parser.add_argument(
+        "--rules",
+        help="YAML rule file; delete-block takes an optional end delimiter to remove "
+        "each matching line through the next line matching end (e.g. a banner through EOF)",
+    )
     parser.add_argument("--output", help="new output file; never overwritten")
     parser.add_argument(
         "--verbose",
