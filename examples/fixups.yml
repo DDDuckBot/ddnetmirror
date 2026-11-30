@@ -24,6 +24,10 @@
 # "fixup-rules: rules.yml" in a ddn build project's ddnetmirror.yml:
 # $ ddn fixup --check rules.yml
 # $ ddn fixup configs/original/leaf1.cfg --rules rules.yml --output leaf1-lab.cfg
+# With --no-originals (or "no-originals: true"), only the fixed-up configs
+# are written and configs/original stays absent in a new lab. Originals from
+# earlier runs are kept until you remove them. Preview on a saved copy
+# instead. These rules are not a secrets sanitizer.
 #
 # Matching
 #

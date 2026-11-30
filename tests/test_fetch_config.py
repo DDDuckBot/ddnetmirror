@@ -1809,3 +1809,473 @@ def test_failed_eligibility_lookup_is_an_error_not_an_unrestricted_selection(mix
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "error: EOS eligibility lookup (system eos tag) failed: unavailable" in captured.err
+
+
+# --no-originals: only fixed-up lab configs are written (issue #100)
+
+NO_ORIGINALS = (*LAB_ARGS, "--no-originals")
+
+
+def run_no_originals(tmp_path, *extra, rules=FIXUP_RULES):
+    (tmp_path / "rules.yml").write_text(rules)
+    return cli.main(["fetch", "--server", "cv.example:443", *NO_ORIGINALS, *extra])
+
+
+def test_no_originals_writes_only_fixed_up_lab_configs(batch, tmp_path, capsys):
+    batch["lldp"] = {"SN1": [nbr("Ethernet1", "spine1", "Ethernet49/1")], "SN3": [port("Ethernet49/1")]}
+
+    assert run_no_originals(tmp_path) == 0
+
+    out = tmp_path / "lab"
+    assert set(files(out)) == {"lab1.clab.yml", "configs/lab/leaf1.cfg", "configs/lab/leaf2.cfg",
+                               "configs/lab/spine1.cfg"}
+    assert not (out / "configs" / "original").exists()
+    assert stat.S_IMODE((out / "configs").stat().st_mode) == 0o700
+    for serial, name in batch["hostnames"].items():
+        startup = out / "configs" / "lab" / f"{name}.cfg"
+        assert startup.read_bytes() == f"! lab-{serial} café\r\nend".encode()
+        assert stat.S_IMODE(startup.stat().st_mode) == 0o600
+    for data in files(out).values():
+        assert b"! SN" not in data  # no original text anywhere
+    topo = (out / "lab1.clab.yml").read_text()
+    assert yaml.safe_load(topo)["topology"]["defaults"]["startup-config"] == \
+        "configs/lab/__clabNodeName__.cfg"
+    assert "# 3 of 3 devices with a fixed-up startup config; 1 links." in topo
+    stdout, err = capsys.readouterr()
+    assert "configs/original" not in stdout + err
+    assert "retrieved 3 of 3 devices with tag site=lab (originals not saved: --no-originals); " \
+        "0 failed" in stdout
+    assert "fixed up 3 of 3 retrieved configs; wrote 3 of 3 into lab/configs/lab; " \
+        "0 fixup failed, 0 write failed" in stdout
+    assert "containerlab deploy -t" in stdout
+
+
+@pytest.mark.parametrize("argv, message", [
+    (("--tag", "site=lab", "--output-dir", "lab", "--no-originals"), "--no-originals requires --lab-name"),
+    (("--tag", "site=lab", "--output-dir", "lab", "--lldp", "--no-originals"),
+     "--no-originals requires --lab-name"),
+    (("--hostname", "leaf1", "--no-originals"), "--no-originals requires --lab-name"),
+    (("--tag", "site=lab", "--list", "--no-originals"), "--list cannot be combined with --no-originals"),
+    ((*TOPOLOGY_ARGS, "--fixup-rules", "none", "--no-originals"),
+     "--no-originals requires fixup rules; --fixup-rules none disables them"),
+])
+def test_no_originals_rejects_incompatible_invocations_before_collection(
+        batch, tmp_path, capsys, argv, message):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["fetch", "--server", "cv.example:443", *argv])
+
+    assert exc.value.code == 2 and message in capsys.readouterr().err
+    assert batch["config_ids"] == [] and batch["filters"] == [] and batch["tag_filters"] == []
+    assert not (tmp_path / "lab").exists()
+
+
+@pytest.mark.parametrize("rules, message", [
+    (None, "--no-originals requires fixup rules, but none are in use (no --fixup-rules and no "),
+    ("- {op: nope}\n", "unknown op 'nope'"),
+])
+def test_no_originals_without_valid_rules_fails_before_collection(
+        batch, tmp_path, capsys, rules, message):
+    if rules is not None:
+        user_fixups(tmp_path, rules)
+
+    assert run("--no-originals", selector=TOPOLOGY_ARGS) == 1
+
+    assert message in capsys.readouterr().err
+    assert batch["config_ids"] == [] and batch["filters"] == [] and batch["tag_filters"] == []
+    assert not (tmp_path / "lab").exists()
+
+
+def test_no_originals_uses_the_user_default_rules(batch, tmp_path, capsys):
+    batch["lldp"] = {"SN1": [port("Ethernet1")]}
+    path = user_fixups(tmp_path)
+
+    assert run("--no-originals", selector=TOPOLOGY_ARGS) == 0
+
+    out = tmp_path / "lab"
+    assert set(files(out)) == {"lab1.clab.yml", "configs/lab/leaf1.cfg", "configs/lab/leaf2.cfg",
+                               "configs/lab/spine1.cfg"}
+    assert (out / "configs" / "lab" / "leaf1.cfg").read_bytes() == "! lab-SN1 café\r\nend".encode()
+    assert f"fixup rules: {path} (user default)\n" in capsys.readouterr().out
+
+
+def test_default_runs_still_write_originals(batch, tmp_path):
+    batch["lldp"] = {"SN1": [port("Ethernet1")]}
+
+    assert run_fixups(tmp_path) == 0
+
+    assert (tmp_path / "lab" / "configs" / "original" / "leaf1.cfg").read_bytes() == \
+        "! SN1 café\r\nend".encode()
+
+
+SENTINEL = "SYNTHETIC-SENTINEL-7f3a"
+
+
+class RaisingResult(dict):
+    """A get_config result whose lookup fails with the sentinel in the message."""
+
+    def __getitem__(self, key):
+        raise RuntimeError(f"client error quoting {SENTINEL}")
+
+
+def test_no_originals_partial_success_never_shows_or_keeps_original_text(
+        batch, tmp_path, capsys, monkeypatch):
+    from ddnetmirror import fixup
+
+    batch["serials"] = batch["tagged"] = ["SN1", "SN2", "SN3", "SN4"]
+    batch["hostnames"]["SN4"] = "leaf4"
+    batch["results"] = {
+        "SN1": {"config": "! SN1 café\r\nend", "errors": []},
+        "SN2": RaisingResult(),  # retrieval fails with an unexpected exception
+        "SN3": {"config": f"! SN3 {SENTINEL}\nend\n", "errors": []},  # fixup fails
+        "SN4": {"config": "", "errors": ["unavailable"]},  # retrieval fails: count only
+    }
+    batch["lldp"] = {s: [port("Ethernet1")] for s in batch["serials"]}
+    apply_rules = fixup.apply_rules
+
+    def failing(rules, text, **kwargs):
+        if SENTINEL in text:
+            raise ValueError(f"cannot transform {text!r}")
+        return apply_rules(rules, text, **kwargs)
+
+    monkeypatch.setattr(fixup, "apply_rules", failing)
+
+    assert run_no_originals(tmp_path, "--verbose") == 1
+
+    out = tmp_path / "lab"
+    assert set(files(out)) == {"lab1.clab.yml", "configs/lab/leaf1.cfg"}  # no temp files
+    assert not (out / "configs" / "original").exists()
+    assert all(SENTINEL.encode() not in data for data in files(tmp_path).values())
+    topo = (out / "lab1.clab.yml").read_text()
+    assert yaml.safe_load(topo)["topology"]["nodes"] == {"leaf1": {}}
+    assert "# 1 of 4 devices with a fixed-up startup config; 0 links." in topo
+    assert "INCOMPLETE" in topo
+    stdout, err = capsys.readouterr()
+    assert SENTINEL not in stdout + err
+    assert "failed: leaf2 (SN2): retrieval failed (RuntimeError)" in err
+    assert "failed: spine1 (SN3): fixup failed, nothing written (ValueError)" in err
+    assert ("failed: leaf4 (SN4): retrieval failed: CloudVision get_config returned 1 error(s) "
+            "(text not shown with --no-originals)") in err
+    assert "retrieved 2 of 4 devices with tag site=lab (originals not saved: --no-originals); " \
+        "2 failed" in stdout
+    assert "fixed up 1 of 2 retrieved configs; wrote 1 of 1 into lab/configs/lab; " \
+        "1 fixup failed, 0 write failed" in stdout
+    assert "containerlab deploy" not in stdout
+
+
+def test_no_originals_refuses_existing_lab_config_before_retrieving_it(batch, tmp_path, capsys):
+    batch["lldp"] = {s: [port("Ethernet1")] for s in batch["serials"]}
+    existing = tmp_path / "lab" / "configs" / "lab" / "leaf2.cfg"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("keep me")
+
+    assert run_no_originals(tmp_path) == 1
+
+    assert existing.read_text() == "keep me"
+    assert "SN2" not in batch["config_ids"]  # never retrieved
+    topo = (tmp_path / "lab" / "lab1.clab.yml").read_text()
+    assert yaml.safe_load(topo)["topology"]["nodes"] == {"leaf1": {}, "spine1": {}}
+    assert "already exists; not overwriting" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_no_originals_keeps_and_warns_about_earlier_originals(batch, tmp_path, capsys, force):
+    batch["lldp"] = {s: [port("Ethernet1")] for s in batch["serials"]}
+    out = tmp_path / "lab"
+    if force:
+        assert run_fixups(tmp_path) == 0  # an earlier default run: originals, lab configs, topology
+    else:
+        (out / "configs" / "original").mkdir(parents=True)
+        (out / "configs" / "original" / "leaf1.cfg").write_text("earlier original")
+    (out / "configs" / "collected").mkdir()  # older versions' name
+    (out / "configs" / "collected" / "leaf1.cfg").write_text("older original")
+    previous = files(out)
+    capsys.readouterr()
+
+    batch["results"]["SN1"] = {"config": "! SN1 new\nend\n", "errors": []}
+    assert run_no_originals(tmp_path, *(["--force"] if force else [])) == 0
+
+    now = files(out)
+    for name in previous:
+        if name.startswith(("configs/original/", "configs/collected/")):
+            assert now[name] == previous[name]  # kept as they are
+    assert now["configs/lab/leaf1.cfg"] == b"! lab-SN1 new\nend\n"
+    assert not any(n.startswith(("configs/original/", "configs/collected/"))
+                   for n in set(now) - set(previous))
+    err = capsys.readouterr().err
+    for sub in ("original", "collected"):
+        assert (f"warning: lab/configs/{sub} exists from an earlier run; --no-originals does not "
+                "write there, but leaves original configs already there in place") in err
+    assert "remove them yourself" in err
+
+
+def test_no_originals_warns_about_nothing_in_a_new_directory(batch, tmp_path, capsys):
+    batch["lldp"] = {"SN1": [port("Ethernet1")]}
+
+    assert run_no_originals(tmp_path) == 0
+
+    assert "earlier run" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", ["retrieval", "fixup", "rename"])
+def test_no_originals_force_never_counts_stale_lab_configs(
+        batch, tmp_path, capsys, monkeypatch, failure):
+    from ddnetmirror import fixup
+
+    batch["lldp"] = {s: [port("Ethernet1")] for s in batch["serials"]}
+    assert run_no_originals(tmp_path) == 0
+    out = tmp_path / "lab"
+    previous = files(out)
+
+    if failure == "retrieval":
+        batch["results"]["SN2"] = {"config": "", "errors": ["unavailable"]}
+    elif failure == "fixup":
+        apply_rules = fixup.apply_rules
+        monkeypatch.setattr(fixup, "apply_rules", lambda rules, text, **kw: (
+            (_ for _ in ()).throw(RuntimeError(text)) if "SN2" in text
+            else apply_rules(rules, text, **kw)))
+    else:
+        real_replace = os.replace
+        monkeypatch.setattr(fetch_config.os, "replace", lambda src, dst: (
+            (_ for _ in ()).throw(OSError("rename failed")) if dst.endswith("leaf2.cfg")
+            else real_replace(src, dst)))
+
+    assert run_no_originals(tmp_path, "--force") == 1
+
+    now = files(out)
+    assert set(now) == set(previous)  # no temp files, no originals
+    assert now["configs/lab/leaf2.cfg"] == previous["configs/lab/leaf2.cfg"]  # stale, kept
+    topo = now["lab1.clab.yml"].decode()
+    assert yaml.safe_load(topo)["topology"]["nodes"] == {"leaf1": {}, "spine1": {}}
+    assert "INCOMPLETE" in topo
+    stdout, err = capsys.readouterr()
+    assert "! SN2" not in stdout + err
+    counts = {"retrieval": "retrieved 2 of 3", "fixup": "1 fixup failed, 0 write failed",
+              "rename": "0 fixup failed, 1 write failed"}
+    assert counts[failure] in stdout
+
+
+@pytest.mark.parametrize("setting, argv", [("no-originals: true\n", []),
+                                           ("no-originals: false\n", ["--no-originals"])])
+def test_ddn_build_no_originals_writes_only_lab_configs(batch, tmp_path, monkeypatch, capsys,
+                                                        setting, argv):
+    batch["lldp"] = {s: [port("Ethernet1")] for s in batch["serials"]}
+    project = tmp_path / "proj"
+    (project / "rules").mkdir(parents=True)
+    (project / "rules" / "lab.yml").write_text(FIXUP_RULES)
+    (project / "ddnetmirror.yml").write_text(
+        "server: cv.example:443\nname: lab1\ntag: site=lab\nimage: ceos:4.35.7.2M\n"
+        f"fixup-rules: rules/lab.yml\n{setting}")
+    monkeypatch.chdir(project)
+
+    assert cli.main(["build", *argv]) == 0
+
+    assert set(files(project)) == {"ddnetmirror.yml", "rules/lab.yml", "lab1.clab.yml",
+                                   "configs/lab/leaf1.cfg", "configs/lab/leaf2.cfg",
+                                   "configs/lab/spine1.cfg"}
+    assert (project / "configs" / "lab" / "leaf1.cfg").read_bytes() == "! lab-SN1 café\r\nend".encode()
+    assert 'startup-config: "configs/lab/__clabNodeName__.cfg"' in (project / "lab1.clab.yml").read_text()
+    assert "containerlab deploy -t" in capsys.readouterr().out
+
+
+def test_ddn_build_no_originals_without_rules_fails_before_collection(
+        batch, tmp_path, monkeypatch, capsys):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "ddnetmirror.yml").write_text(
+        "server: cv.example:443\nname: lab1\ntag: site=lab\nfixup-rules: none\nno-originals: true\n")
+    monkeypatch.chdir(project)
+
+    assert cli.main(["build"]) == 2
+
+    assert "--no-originals requires fixup rules" in capsys.readouterr().err
+    assert batch["config_ids"] == [] and batch["tag_filters"] == []
+    assert set(files(project)) == {"ddnetmirror.yml"}
+
+
+def test_no_originals_hides_server_error_text(batch, tmp_path, capsys):
+    batch["lldp"] = {s: [port("Ethernet1")] for s in batch["serials"]}
+    batch["results"]["SN2"] = {"config": "", "errors": [f"bad line: username admin {SENTINEL}",
+                                                         "second error"]}
+
+    assert run_no_originals(tmp_path) == 1
+
+    stdout, err = capsys.readouterr()
+    assert SENTINEL not in stdout + err
+    assert ("failed: leaf2 (SN2): retrieval failed: CloudVision get_config returned 2 error(s) "
+            "(text not shown with --no-originals)") in err
+    assert all(SENTINEL.encode() not in data for data in files(tmp_path).values())
+    assert (tmp_path / "lab" / "configs" / "lab" / "spine1.cfg").exists()  # later device written
+
+
+def test_default_mode_still_reports_server_error_text(batch, tmp_path, capsys):
+    batch["results"]["SN2"] = {"config": "", "errors": ["synthetic server error"]}
+
+    assert run_batch() == 1
+
+    assert "failed: leaf2 (SN2): get_config failed: synthetic server error" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure, reason", [
+    ("surrogate", "write failed (UnicodeEncodeError)"),
+    ("value", "write failed (ValueError)"),
+    ("oserror", "write failed (OSError)"),
+    ("errno", "write failed (OSError: No space left on device)"),
+])
+def test_no_originals_unexpected_write_errors_hide_their_text_and_continue(
+        batch, tmp_path, capsys, monkeypatch, failure, reason):
+    import errno
+
+    batch["lldp"] = {s: [port("Ethernet1")] for s in batch["serials"]}
+    if failure == "surrogate":  # a data-dependent encoding error
+        batch["results"]["SN2"] = {"config": f"! SN2 {SENTINEL} \ud800\nend\n", "errors": []}
+    else:
+        real_fdopen = os.fdopen
+        error = {"value": ValueError(f"cannot write {SENTINEL}"),
+                 "oserror": OSError(f"cannot write {SENTINEL}"),
+                 "errno": OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), SENTINEL)}[failure]
+
+        calls = []
+
+        def fdopen(fd, mode):  # lab configs are written in serial order: leaf2 is second
+            f = real_fdopen(fd, mode)
+            calls.append(fd)
+            if len(calls) == 2:
+                f.close()
+                raise error
+            return f
+
+        batch["results"]["SN2"] = {"config": f"! SN2 {SENTINEL}\nend\n", "errors": []}
+        monkeypatch.setattr(fetch_config.os, "fdopen", fdopen)
+
+    assert run_no_originals(tmp_path) == 1
+
+    stdout, err = capsys.readouterr()
+    assert SENTINEL not in stdout + err and "\\ud800" not in stdout + err
+    assert f"failed: leaf2 (SN2): {reason}" in err
+    assert "0 fixup failed, 1 write failed" in stdout
+    out = tmp_path / "lab"
+    assert set(files(out)) == {"lab1.clab.yml", "configs/lab/leaf1.cfg", "configs/lab/spine1.cfg"}
+    assert all(SENTINEL.encode() not in data for data in files(tmp_path).values())
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("alias", ["canonical", "legacy", "nested", "absolute", "reverse"])
+def test_no_originals_refuses_a_lab_directory_aliasing_original_configs(
+        batch, tmp_path, capsys, alias, force):
+    configs = tmp_path / "lab" / "configs"
+    originals = configs / ("collected" if alias == "legacy" else "original")
+    if alias == "reverse":  # configs/original points into a real configs/lab
+        (configs / "lab").mkdir(parents=True)
+        originals.symlink_to("lab")
+    else:
+        originals.mkdir(parents=True)
+        target = {"canonical": "original", "legacy": "collected", "nested": "original/sub",
+                  "absolute": str(originals)}[alias]
+        if alias == "nested":
+            (originals / "sub").mkdir()
+        (configs / "lab").symlink_to(target)
+    for name in ("leaf1", "leaf2"):
+        (originals / f"{name}.cfg").write_text(f"earlier original {name}")
+    before = files(tmp_path / "lab")
+
+    assert run_no_originals(tmp_path, *(["--force"] if force else [])) == 1
+
+    assert files(tmp_path / "lab") == before  # nothing written, originals intact
+    assert batch["config_ids"] == [] and batch["tag_filters"] == []  # before collection
+    err = capsys.readouterr().err
+    assert f"warning: lab/configs/{originals.name} exists from an earlier run" in err
+    assert "error: lab/configs/lab is the same directory as" in err
+    assert f"the original configs in lab/configs/{originals.name} remain in place" in err
+
+
+def test_no_originals_writes_through_a_lab_symlink_to_an_unrelated_directory(
+        batch, tmp_path, capsys):
+    batch["lldp"] = {"SN1": [port("Ethernet1")]}
+    configs = tmp_path / "lab" / "configs"
+    (configs / "original").mkdir(parents=True)
+    (configs / "original" / "leaf1.cfg").write_text("earlier original")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (configs / "lab").symlink_to(elsewhere)
+
+    assert run_no_originals(tmp_path, "--force") == 0
+
+    assert (configs / "original" / "leaf1.cfg").read_text() == "earlier original"
+    assert (elsewhere / "leaf1.cfg").read_bytes() == "! lab-SN1 café\r\nend".encode()
+    assert "earlier run" in capsys.readouterr().err
+
+
+def mountinfo_line(mount_id, device, root, point):
+    def esc(path):
+        return str(path).replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+    return f"{mount_id} 1 {device} {esc(root)} {esc(point)} rw,relatime shared:1 - ext4 /dev/x rw\n"
+
+
+def bind_layout(tmp_path, monkeypatch, legacy, lab_device, lab_root):
+    """A real 'my lab' tree with configs/lab a plain directory, and a synthetic
+    mountinfo that mounts lab_root of lab_device at configs/lab (8:1 holds /)."""
+    out = tmp_path / "my lab"
+    sub = "collected" if legacy else "original"
+    originals = out / "configs" / sub
+    (originals / "sub").mkdir(parents=True)
+    (originals / "sub" / "leaf1.cfg").write_text("earlier original")
+    (out / "configs" / "lab").mkdir()
+    real = os.path.realpath(out)
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        mountinfo_line(20, "8:1", "/", "/")
+        + mountinfo_line(21, "0:30", "/", "/proc")
+        + mountinfo_line(22, lab_device, lab_root.format(out=real, sub=sub),
+                         os.path.join(real, "configs", "lab")))
+    monkeypatch.setattr(fetch_config, "MOUNTINFO", str(mountinfo))
+    return out, originals
+
+
+def run_in(out, *extra):
+    (out.parent / "rules.yml").write_text(FIXUP_RULES)
+    return cli.main(["fetch", "--server", "cv.example:443", "--tag", "site=lab",
+                     f"--output-dir={out}", "--lldp", "--lab-name", "lab1", "--image",
+                     "ceos:4.35.7.2M", f"--fixup-rules={out.parent / 'rules.yml'}",
+                     "--no-originals", *extra])
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("lab_root", ["{out}/configs/{sub}/sub", "{out}/configs/{sub}"])
+def test_no_originals_refuses_a_lab_directory_bind_mounted_from_originals(
+        batch, tmp_path, monkeypatch, capsys, legacy, lab_root):
+    out, originals = bind_layout(tmp_path, monkeypatch, legacy, "8:1", lab_root)
+    before = files(out)
+
+    assert run_in(out, "--force") == 1
+
+    assert files(out) == before  # earlier original unchanged, nothing written
+    assert batch["config_ids"] == [] and batch["tag_filters"] == [] and batch["filters"] == []
+    err = capsys.readouterr().err
+    assert f"warning: {originals} exists from an earlier run" in err
+    assert f"error: {out}/configs/lab is the same directory as {originals} or inside it" in err
+    assert f"the original configs in {originals} remain in place" in err
+
+
+@pytest.mark.parametrize("lab_device, lab_root", [
+    ("0:55", "{out}/configs/{sub}/sub"),  # same path on another filesystem
+    ("8:1", "{out}/configs/{sub}2"),  # sibling sharing a name prefix
+    ("8:1", "/srv/lab space"),  # unrelated directory
+])
+def test_no_originals_allows_unrelated_lab_mounts(
+        batch, tmp_path, monkeypatch, capsys, lab_device, lab_root):
+    batch["lldp"] = {"SN1": [port("Ethernet1")]}
+    out, originals = bind_layout(tmp_path, monkeypatch, False, lab_device, lab_root)
+
+    assert run_in(out, "--force") == 0
+
+    assert (originals / "sub" / "leaf1.cfg").read_text() == "earlier original"
+    assert (out / "configs" / "lab" / "leaf1.cfg").read_bytes() == "! lab-SN1 café\r\nend".encode()
+    assert "earlier run" in capsys.readouterr().err
+
+
+def test_no_originals_without_mountinfo_keeps_the_path_checks(batch, tmp_path, monkeypatch):
+    batch["lldp"] = {"SN1": [port("Ethernet1")]}
+    out, _ = bind_layout(tmp_path, monkeypatch, False, "8:1", "{out}/configs/{sub}/sub")
+    monkeypatch.setattr(fetch_config, "MOUNTINFO", str(tmp_path / "missing"))
+
+    assert run_in(out) == 0  # not Linux-visible: only realpath and samefile apply

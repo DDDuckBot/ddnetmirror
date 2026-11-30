@@ -168,3 +168,32 @@ def test_ctrl_c_while_loading_the_project_exits_130(lab, monkeypatch, capsys):
     assert build.main([]) == 130
     assert capsys.readouterr().err == "interrupted\n"
     assert lab["fetch"] == []
+
+
+@pytest.mark.parametrize("setting, cli, enabled", [
+    ("", [], False),  # default: originals are written
+    ("no-originals: false\n", [], False),
+    ("no-originals: true\n", [], True),
+    ("", ["--no-originals"], True),
+    ("no-originals: false\n", ["--no-originals"], True),  # an explicit --no-originals wins
+    ("no-originals: true\n", ["--no-originals"], True),
+])
+def test_no_originals_comes_from_the_command_line_else_the_project(lab, tmp_path, setting, cli,
+                                                                   enabled):
+    (tmp_path / "ddnetmirror.yml").write_text(PROJECT + setting)
+
+    assert build.main(cli) == 0
+
+    argv = lab["fetch"][0][0]
+    assert ("--no-originals" in argv) is enabled
+    assert fetch_config.build_parser().parse_args(argv).no_originals is enabled
+
+
+@pytest.mark.parametrize("value", ["enabled", "'true'", "1", "0", "null", "[]", "''"])
+def test_non_boolean_no_originals_stops_before_cloudvision(lab, tmp_path, capsys, value):
+    (tmp_path / "ddnetmirror.yml").write_text(PROJECT + f"no-originals: {value}\n")
+
+    assert build.main([]) == 1
+
+    assert "no-originals must be true or false" in capsys.readouterr().err
+    assert lab["fetch"] == []

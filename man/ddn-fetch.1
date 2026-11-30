@@ -1,9 +1,9 @@
-.TH DDN-FETCH "1" "2026\-11\-25" "ddnetmirror 1.0.0" "ddnetmirror manual"
+.TH DDN-FETCH "1" "2026\-11\-30" "ddnetmirror 1.0.0" "ddnetmirror manual"
 .SH NAME
 ddn fetch \- fetch running configs, LLDP links and a Containerlab topology from CloudVision
 .SH SYNOPSIS
 .B ddn
-fetch [-h] --server SERVER (--hostname HOSTNAME | --tag EXPR) [--exclude-host HOSTNAME] [--list] [--ca-file CA_FILE] [--token-file PATH] [--output OUTPUT | --output-dir OUTPUT_DIR] [--lldp] [--lab-name LAB_NAME] [--image IMAGE] [--fixup-rules RULES.yml] [--verbose] [--force]
+fetch [-h] --server SERVER (--hostname HOSTNAME | --tag EXPR) [--exclude-host HOSTNAME] [--list] [--ca-file CA_FILE] [--token-file PATH] [--output OUTPUT | --output-dir OUTPUT_DIR] [--lldp] [--lab-name LAB_NAME] [--image IMAGE] [--fixup-rules RULES.yml] [--verbose] [--force] [--no-originals]
 .SH DESCRIPTION
 Fetch running configs from CloudVision and save them unchanged. Only EOS devices are selected: those with CloudVision's system\-generated eos tag. The service\-account token is read from \-\-token\-file, else from CLOUDVISION_TOKEN, else from $XDG_CONFIG_HOME/ddnetmirror/token (default ~/.config/ddnetmirror/token).
 
@@ -55,7 +55,7 @@ output file (default: <device hostname>.cfg); never overwritten
 .TP
 \fB\-\-output\-dir\fR \fI\,OUTPUT_DIR\/\fR
 with \-\-tag: collect every device with the tag into DIR/configs/original as
-<hostname>.cfg, unchanged
+<hostname>.cfg, unchanged (none with \-\-no\-originals)
 
 .TP
 \fB\-\-lldp\fR
@@ -87,6 +87,15 @@ never prints config text
 \fB\-\-force\fR
 with \-\-output\-dir: replace existing generated files (original and lab configs,
 topology) instead of refusing; no backups, other files untouched
+
+.TP
+\fB\-\-no\-originals\fR
+with \-\-lab\-name and fixup rules (\-\-fixup\-rules or the user default): apply the
+rules in memory and write only the fixed\-up configs to DIR/configs/lab.
+DIR/configs/original is not created or written. Original configs of earlier
+runs stay in place with a warning, also with \-\-force, until you remove them
+yourself. The fixed\-up configs are whatever your rules make of the originals,
+so this is not a secrets sanitizer.
 
 .SH DISTRIBUTION
 The latest version of ddnetmirror may be downloaded from

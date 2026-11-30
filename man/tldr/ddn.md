@@ -16,6 +16,10 @@
 
 `ddn fetch --server {{www.arista.io}} --tag {{site=lab}} --output-dir {{lab1}} --lldp --lab-name {{lab1}} --image {{ceos:4.35.7.2M}} --fixup-rules {{rules.yml}}`
 
+- Write only the fixed-up configs, without unchanged originals in `configs/original` (originals already there are kept; not a secrets sanitizer):
+
+`ddn fetch --server {{www.arista.io}} --tag {{site=lab}} --output-dir {{lab1}} --lldp --lab-name {{lab1}} --fixup-rules {{rules.yml}} --no-originals`
+
 - Collect the devices selected by a tag expression (`not`, `and`, `or`, parentheses):
 
 `ddn fetch --server {{www.arista.io}} --tag '{{(site=lab or site=dr) and not role=spine}}' --output-dir {{lab1}} --lldp`
@@ -55,6 +59,10 @@
 - Generate it with the token of one environment:
 
 `ddn build --token-file {{~/.config/ddnetmirror/tokens/staging}}`
+
+- Generate it with only the fixed-up configs (or set `no-originals: true` in `ddnetmirror.yml`):
+
+`ddn build --no-originals`
 
 - Regenerate it in place, replacing its generated files (no backups; only when safe for the running lab):
 

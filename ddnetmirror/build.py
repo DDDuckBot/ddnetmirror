@@ -2,8 +2,9 @@
 
 Reads the project file and runs the same collection, fixup and topology path as
 `ddn fetch --tag ... --output-dir . --lldp --lab-name NAME` (plus --force with
-ddn build --force). Loading the project file runs nothing. Deploying the lab is
-left to the operator and Containerlab.
+ddn build --force, and --no-originals with ddn build --no-originals or
+no-originals: true in the project file). Loading the project file runs nothing.
+Deploying the lab is left to the operator and Containerlab.
 """
 
 import argparse
@@ -16,7 +17,7 @@ from ddnetmirror import fetch_config
 
 PROJECT_FILE = "ddnetmirror.yml"
 REQUIRED = ("server", "name", "tag")
-OPTIONAL = ("cacert", "fixup-rules", "image", "exclude-hosts")
+OPTIONAL = ("cacert", "fixup-rules", "image", "exclude-hosts", "no-originals")
 
 
 class ProjectError(Exception):
@@ -24,7 +25,8 @@ class ProjectError(Exception):
 
 
 def load_project(directory="."):
-    """Read and validate directory/ddnetmirror.yml; return a dict of strings.
+    """Read and validate directory/ddnetmirror.yml; return a dict of strings
+    (exclude-hosts: a list of strings; no-originals: a bool).
 
     A leading ~ in cacert and fixup-rules is expanded; relative paths are
     relative to directory. Only
@@ -53,6 +55,9 @@ def load_project(directory="."):
             if not isinstance(value, list) or not all(
                     isinstance(h, str) and h.strip() for h in value):
                 raise ProjectError(f"{path}: exclude-hosts must be a list of hostnames")
+        elif key == "no-originals":
+            if not isinstance(value, bool):
+                raise ProjectError(f"{path}: no-originals must be true or false")
         elif not isinstance(value, str) or not value.strip():
             raise ProjectError(f"{path}: {key} must be a non-empty string")
     try:
@@ -72,10 +77,11 @@ def load_project(directory="."):
     return project
 
 
-def fetch_args(project, directory=".", token_file=None, force=False):
+def fetch_args(project, directory=".", token_file=None, force=False, no_originals=False):
     """ddn fetch arguments for the project, generating into directory.
     token_file and force come from the ddn build command line, never from the
-    project file.
+    project file. no_originals (ddn build --no-originals) enables --no-originals;
+    otherwise the project's no-originals setting applies (default false).
 
     Every value is attached as --option=value, so a value starting with "-"
     stays a value instead of being parsed as an option."""
@@ -90,6 +96,8 @@ def fetch_args(project, directory=".", token_file=None, force=False):
         args.append(f"--token-file={token_file}")
     if force:
         args.append("--force")
+    if no_originals or project.get("no-originals", False):
+        args.append("--no-originals")
     return args
 
 
@@ -104,7 +112,8 @@ def build_parser(prog=None):
         f"{PROJECT_FILE} keys: server, name, tag (KEY=VALUE, a bare KEY or an expression, "
         "as for ddn fetch --tag); optional cacert, "
         "fixup-rules (a path or none), image, exclude-hosts (a list of hostnames, as for "
-        "ddn fetch --exclude-host). The token is read as for ddn fetch: "
+        "ddn fetch --exclude-host), no-originals (true or false, default false, and "
+        "--no-originals enables it either way). The token is read as for ddn fetch: "
         "--token-file, else CLOUDVISION_TOKEN, else the default token file.",
     )
     fetch_config.add_token_file_argument(parser)
@@ -115,6 +124,9 @@ def build_parser(prog=None):
         "ddn fetch --force does; no backups, other files untouched. Rebuild only when that is "
         "safe for your lab",
     )
+    fetch_config.add_no_originals_argument(
+        parser, f" Same as ddn fetch --no-originals. Without it, no-originals in {PROJECT_FILE} "
+        "applies, and the default is off.")
     return parser
 
 
@@ -133,8 +145,8 @@ def main(argv=None, prog=None):
         print("interrupted", file=sys.stderr)
         return 130
     try:
-        return fetch_config.main(fetch_args(project, directory, args.token_file, args.force),
-                                 prog=prog, base_dir=directory)
+        argv = fetch_args(project, directory, args.token_file, args.force, args.no_originals)
+        return fetch_config.main(argv, prog=prog, base_dir=directory)
     except SystemExit as exc:  # usage error from the generated arguments
         return exc.code if isinstance(exc.code, int) else 2
 
