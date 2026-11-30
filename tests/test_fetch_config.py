@@ -2164,7 +2164,7 @@ def test_no_originals_unexpected_write_errors_hide_their_text_and_continue(
 
 @pytest.mark.parametrize("alias, force", [
     ("canonical", False), ("canonical", True),
-    ("legacy", True), ("nested", True), ("reverse", True),
+    ("legacy", True), ("nested", True), ("absolute", True), ("reverse", True),
 ])
 def test_no_originals_refuses_a_lab_directory_aliasing_original_configs(
         batch, tmp_path, capsys, alias, force):
@@ -2175,7 +2175,8 @@ def test_no_originals_refuses_a_lab_directory_aliasing_original_configs(
         originals.symlink_to("lab")
     else:
         originals.mkdir(parents=True)
-        target = {"canonical": "original", "legacy": "collected", "nested": "original/sub"}[alias]
+        target = {"canonical": "original", "legacy": "collected", "nested": "original/sub",
+                  "absolute": str(originals)}[alias]
         if alias == "nested":
             (originals / "sub").mkdir()
         (configs / "lab").symlink_to(target)

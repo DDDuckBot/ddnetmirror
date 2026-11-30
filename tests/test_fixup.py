@@ -503,6 +503,9 @@ def test_unterminated_block_fails_cli_without_writing_or_changing_output(tmp_pat
     ("{op: delete-block, match: x, end: [EOF]}", "rule 1 (delete-block): end must be a non-empty string"),
     ("{op: delete-block, match: x, end: '(', regex: true}", "rule 1 (delete-block): invalid end regex '('"),
     ("{op: delete-line, match: x, end: EOF}", "rule 1 (delete-line): unknown field end"),
+    ("{op: replace, match: x, with: y, end: EOF}", "rule 1 (replace): unknown field end"),
+    ("{op: insert-if-missing, match: x, text: y, end: EOF}", "rule 1 (insert-if-missing): unknown field end"),
+    ("{op: collapse-separators, end: EOF}", "rule 1 (collapse-separators): unknown field end"),
 ])
 def test_bad_end_field_is_rejected_at_load(tmp_path, capsys, rule, message):
     (tmp_path / "rules.yml").write_text(f"- {rule}\n")
