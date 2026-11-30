@@ -265,7 +265,7 @@ def build_parser(prog=None):
     parser.add_argument("input", nargs="?", help="config file to read (UTF-8)")
     parser.add_argument(
         "--rules",
-        help="YAML rule file; delete-block takes an optional end delimiter to remove "
+        help="YAML rule file. A delete-block rule may set an optional end delimiter to remove "
         "each matching line through the next line matching end (e.g. a banner through EOF)",
     )
     parser.add_argument("--output", help="new output file; never overwritten")

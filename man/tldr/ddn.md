@@ -44,7 +44,11 @@
 
 `ddn fixup {{lab1/configs/original/leaf1.cfg}} --rules {{rules.yml}} --output {{leaf1-lab.cfg}}`
 
-- Check a rule file that removes banners (`delete-block` with an `end` delimiter) without reading or writing any config:
+- Check a fixup rule file without reading or writing any config:
+
+`ddn fixup --check {{rules.yml}}`
+
+- Validate a banner-removal rule file (`delete-block` with an `end` delimiter such as `'^EOF\s*$'`) before using it:
 
 `ddn fixup --check {{banner-rules.yml}}`
 
